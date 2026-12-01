@@ -1,6 +1,6 @@
 //! Inspection is dispatched before download planning, so a PAC listing cannot
 //! initialize USB, send loaders, flash, erase, read back, or reboot a device.
-use super::{listing_table::write_table, streaming, with_fastboot, Cli};
+use super::{listing_table::write_table, streaming, Cli};
 use crate::{config::Config, plan};
 use anyhow::{ensure, Context, Result};
 use sdimage::{
@@ -133,14 +133,15 @@ pub(super) fn run(options: &Cli) -> Result<()> {
     let directory = tempfile::Builder::new()
         .prefix("sddownload-list-")
         .tempdir()?;
-    if options.debug {
+    let directory = if options.debug {
         let path = directory.keep();
         sdeasyboot::statusln!("Debug images retained in {}", path.display());
-        streaming::enter_fastboot(options, &settings, &path)?;
+        super::Temporary::Kept(path)
     } else {
-        streaming::enter_fastboot(options, &settings, directory.path())?;
-    }
-    let listing = with_fastboot(options, settings.timeout("get_stage"), |client| {
+        super::Temporary::Owned(directory)
+    };
+    let target = streaming::enter_fastboot(options, &settings, directory.path())?;
+    let listing = target.with_fastboot(settings.timeout("get_stage"), |client| {
         client.list_partitions()
     })?;
     if let Some(warning) = listing.warning {

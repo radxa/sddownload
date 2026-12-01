@@ -51,7 +51,7 @@ Long options use hyphens between words:
 --sd FILE        --ssd FILE       --pac FILE       --nvm FILE
 --sn SERIAL      --b-part         --skip-verify    --verify-first
 --auto           --reboot         --debug
---daemon                          (one operation per USB connection)
+--daemon                          (flash connected boards in parallel)
 --unpac-path DIRECTORY
 --flash PARTITION PATH           (repeatable; image path or matching PAC input)
 --erase 'PARTITION'               (repeatable)
@@ -128,20 +128,23 @@ Flash, erase, reboot, and read operations interact with the connected device.
 
 ### Production flashing
 
-Run `sddownload` once in the foreground and plug in one board at a time.
+Run `sddownload` once in the foreground and plug boards into separate USB ports.
 
 ```sh
 sddownload --daemon --emmc1 firmware.pac
 ```
 
-`--daemon` waits indefinitely for arrival and removal. After each attempt,
-including a failed flash or erase, it reports the result and waits until no
-compatible USB interface is visible before accepting another board. A USB mode
-change after the attempt can also make the interface disappear. Timeouts within
-each attempt still apply. Stop the daemon with Ctrl+C or `kill`.
+`--daemon` uses libusb hotplug events. It starts one worker per USB port, either
+in ROM or directly in Fastboot. If the worker loads an FDA, the Fastboot arrival
+on that port continues the same job. Both daemon and one-shot downloads use the
+selected USB connection for flashing and erase operations. Download interfaces
+must use SemiDrive IDs `3273:0001` through `3273:0005` and expose the expected
+bulk interface and configuration index. USB product strings are not used.
 
-Use file paths for PAC, FDA, and flash inputs. Daemon mode rejects stdin inputs,
-`--list-partitions`, and `--unpac-path`.
+Wait for the result for a port before swapping its board. A failed job leaves
+other workers running. Stop the foreground daemon with Ctrl+C or `kill`.
+Daemon mode requires libusb hotplug support and file inputs, and rejects
+`--read`, `--list-partitions`, and `--unpac-path`.
 
 ### Erase entire storage devices
 

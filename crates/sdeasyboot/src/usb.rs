@@ -1,7 +1,9 @@
 //! USB matching deliberately uses raw iConfiguration (0=ROM, 4=fastboot),
 //! not bConfigurationValue. All protocol I/O is injectable for peer tests.
 use anyhow::{bail, ensure, Context as _, Result};
-use rusb::{Context, Device, DeviceHandle, Direction, TransferType, UsbContext};
+use rusb::{
+    Context, Device, DeviceHandle, Direction, Hotplug, HotplugBuilder, TransferType, UsbContext,
+};
 use std::{
     io::Read,
     path::Path,
@@ -52,6 +54,7 @@ impl Mode {
     }
 }
 
+#[derive(Clone)]
 pub struct DeviceInfo {
     pub device: Device<Context>,
     pub configuration: u8,
@@ -63,8 +66,144 @@ pub struct DeviceInfo {
     pub serial: String,
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Port(u8, Vec<u8>);
+
+impl std::fmt::Display for Port {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)?;
+        for port in &self.1 {
+            write!(f, ".{port}")?;
+        }
+        Ok(())
+    }
+}
+
+impl DeviceInfo {
+    pub fn port(&self) -> Result<Port> {
+        port(&self.device)
+    }
+
+    pub fn address(&self) -> u8 {
+        self.device.address()
+    }
+
+    pub fn bus(&self) -> u8 {
+        self.device.bus_number()
+    }
+
+    pub fn wait_ready(mut self, timeout: Duration) -> Result<Self> {
+        wait_for_match(timeout, "USB permissions", || {
+            match read_serial(&self.device) {
+                Ok(serial) => {
+                    self.serial = serial;
+                    Ok(vec![self.clone()])
+                }
+                Err(error) if error.downcast_ref::<rusb::Error>() == Some(&rusb::Error::Access) => {
+                    Err(TransientDiscovery(format!("{error:#}")).into())
+                }
+                Err(error) => Err(error),
+            }
+        })
+    }
+}
+
+fn port(device: &Device<Context>) -> Result<Port> {
+    let ports = device.port_numbers().context("read USB port path")?;
+    ensure!(!ports.is_empty(), "missing USB port path");
+    Ok(Port(device.bus_number(), ports))
+}
+
+fn supported_download_id(vendor: u16, product: u16) -> bool {
+    vendor == 0x3273 && (1..=5).contains(&product)
+}
+
+fn inspect(
+    device: &Device<Context>,
+    protocol: u8,
+    accepts_configuration: impl Fn(u8) -> bool,
+) -> Option<DeviceInfo> {
+    let descriptor = device.device_descriptor().ok()?;
+    if protocol == 3 && !supported_download_id(descriptor.vendor_id(), descriptor.product_id()) {
+        return None;
+    }
+    for index in 0..descriptor.num_configurations() {
+        let Ok(config) = device.config_descriptor(index) else {
+            continue;
+        };
+        let configuration_index = config.description_string_index().unwrap_or(0);
+        if !accepts_configuration(configuration_index) {
+            continue;
+        }
+        for interface in config.interfaces() {
+            for alt in interface.descriptors() {
+                if (alt.class_code(), alt.sub_class_code(), alt.protocol_code())
+                    != (0xff, 0x42, protocol)
+                {
+                    continue;
+                }
+                let mut input = None;
+                let mut output = None;
+                for endpoint in alt.endpoint_descriptors() {
+                    if endpoint.transfer_type() == TransferType::Bulk {
+                        match endpoint.direction() {
+                            Direction::In => input = Some(endpoint.address()),
+                            Direction::Out => output = Some(endpoint.address()),
+                        }
+                    }
+                }
+                if let (Some(input), Some(output)) = (input, output) {
+                    return Some(DeviceInfo {
+                        device: device.clone(),
+                        configuration: config.number(),
+                        interface: alt.interface_number(),
+                        alternate: alt.setting_number(),
+                        input,
+                        output,
+                        configuration_index,
+                        serial: String::new(),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_serial(device: &Device<Context>) -> Result<String> {
+    let descriptor = device.device_descriptor()?;
+    let hint = |operation, error| {
+        let permissions = if error == rusb::Error::Access {
+            " (check udev/device permissions)"
+        } else {
+            ""
+        };
+        format!(
+            "USB {:04x}:{:04x}: {operation}{permissions}",
+            descriptor.vendor_id(),
+            descriptor.product_id()
+        )
+    };
+    let handle = device
+        .open()
+        .map_err(|error| anyhow::Error::new(error).context(hint("open", error)))?;
+    if descriptor.serial_number_string_index().is_some() {
+        return handle
+            .read_serial_number_string_ascii(&descriptor)
+            .map_err(|error| anyhow::Error::new(error).context(hint("read serial", error)));
+    }
+    Ok(String::new())
+}
+
+fn transient(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<rusb::Error>(),
+        Some(rusb::Error::Access | rusb::Error::NoDevice)
+    )
+}
+
 pub fn discover(protocol: u8, serial: &str) -> Result<Vec<DeviceInfo>> {
-    discover_matching(protocol, serial, |_| true)
+    discover_matching(protocol, serial, None, |_| true)
 }
 
 #[derive(Debug)]
@@ -81,6 +220,7 @@ impl std::error::Error for TransientDiscovery {}
 fn discover_matching(
     protocol: u8,
     serial: &str,
+    location: Option<&Port>,
     accepts_configuration: impl Fn(u8) -> bool,
 ) -> Result<Vec<DeviceInfo>> {
     let context = Context::new().context("initialize libusb")?;
@@ -88,101 +228,27 @@ fn discover_matching(
     let mut failures = vec![];
 
     for device in context.devices()?.iter() {
-        let descriptor = match device.device_descriptor() {
-            Ok(d) => d,
-            Err(_) => continue,
+        if location.is_some_and(|expected| port(&device).as_ref().ok() != Some(expected)) {
+            continue;
+        }
+        let Some(mut info) = inspect(&device, protocol, &accepts_configuration) else {
+            continue;
         };
-        'configs: for i in 0..descriptor.num_configurations() {
-            let config = match device.config_descriptor(i) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let configuration_index = config.description_string_index().unwrap_or(0);
-            if !accepts_configuration(configuration_index) {
-                continue;
+        match read_serial(&device) {
+            Ok(found) if serial.is_empty() || found == serial => {
+                info.serial = found;
+                matches.push(info);
             }
-
-            for interface in config.interfaces() {
-                for alt in interface.descriptors() {
-                    if (alt.class_code(), alt.sub_class_code(), alt.protocol_code())
-                        != (0xff, 0x42, protocol)
-                    {
-                        continue;
-                    }
-
-                    let mut input = None;
-                    let mut output = None;
-
-                    for endpoint in alt.endpoint_descriptors() {
-                        if endpoint.transfer_type() == TransferType::Bulk {
-                            match endpoint.direction() {
-                                Direction::In => input = Some(endpoint.address()),
-                                Direction::Out => output = Some(endpoint.address()),
-                            }
-                        }
-                    }
-
-                    let (Some(input), Some(output)) = (input, output) else {
-                        continue;
-                    };
-                    let failure = |operation, error| {
-                        let hint = if error == rusb::Error::Access {
-                            " (check udev/device permissions)"
-                        } else {
-                            ""
-                        };
-                        let message = format!(
-                            "USB {:04x}:{:04x}: {operation}: {error}{hint}",
-                            descriptor.vendor_id(),
-                            descriptor.product_id()
-                        );
-                        (error, message)
-                    };
-                    let handle = match device.open() {
-                        Ok(h) => h,
-                        Err(e) => {
-                            failures.push(failure("open", e));
-                            break 'configs;
-                        }
-                    };
-                    let found_serial = if descriptor.serial_number_string_index().is_some() {
-                        match handle.read_serial_number_string_ascii(&descriptor) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                failures.push(failure("read serial", e));
-                                break 'configs;
-                            }
-                        }
-                    } else {
-                        String::new()
-                    };
-
-                    if !serial.is_empty() && found_serial != serial {
-                        continue;
-                    }
-                    matches.push(DeviceInfo {
-                        device: device.clone(),
-                        configuration: config.number(),
-                        interface: alt.interface_number(),
-                        alternate: alt.setting_number(),
-                        input,
-                        output,
-                        configuration_index,
-                        serial: found_serial,
-                    });
-                    break 'configs;
-                }
-            }
+            Ok(_) => {}
+            Err(error) => failures.push(error),
         }
     }
 
     if matches.is_empty() && !failures.is_empty() {
-        let retryable = failures
-            .iter()
-            .all(|(error, _)| matches!(error, rusb::Error::Access | rusb::Error::NoDevice));
+        let retryable = failures.iter().all(transient);
         let message = failures
             .into_iter()
-            .map(|(_, message)| message)
+            .map(|error| format!("{error:#}"))
             .collect::<Vec<_>>()
             .join("; ");
         if retryable {
@@ -196,7 +262,7 @@ fn discover_matching(
 
 pub fn wait_for(protocol: u8, serial: &str, timeout: Duration) -> Result<DeviceInfo> {
     wait_for_match(timeout, "USB device", || {
-        discover_matching(protocol, serial, |index| {
+        discover_matching(protocol, serial, None, |index| {
             protocol != 3 || Mode::from_configuration_index(index).is_some()
         })
     })
@@ -204,56 +270,77 @@ pub fn wait_for(protocol: u8, serial: &str, timeout: Duration) -> Result<DeviceI
 
 pub fn wait_for_mode(serial: &str, timeout: Duration, mode: Mode) -> Result<DeviceInfo> {
     wait_for_match(timeout, &format!("{mode:?} device"), || {
-        discover_matching(3, serial, |index| {
+        discover_matching(3, serial, None, |index| {
             Mode::from_configuration_index(index) == Some(mode)
         })
     })
 }
 
-/// Wait indefinitely for arrival or removal of a download device. Inspect
-/// descriptors without opening the device so access errors don't look like removal.
-pub fn wait_for_download_presence(present: bool, include_adb: bool) {
-    let mut reported_error = false;
-    loop {
-        match download_device_present(include_adb) {
-            Ok(found) if found == present => return,
-            Ok(_) => reported_error = false,
-            Err(error) if !reported_error => {
-                crate::statusln!("USB discovery: {error:#}");
-                reported_error = true;
+pub fn wait_on_port(port: &Port, timeout: Duration, mode: Option<Mode>) -> Result<DeviceInfo> {
+    wait_for_match(timeout, &format!("download device on USB port {port}"), || {
+        discover_matching(3, "", Some(port), |index| {
+            Mode::from_configuration_index(index)
+                .is_some_and(|found| mode.is_none_or(|wanted| found == wanted))
+        })
+    })
+}
+
+pub enum HotplugEvent {
+    Arrived { info: DeviceInfo, adb: bool },
+    Left { bus: u8, address: u8 },
+}
+
+struct Monitor<F> {
+    notify: F,
+    include_adb: bool,
+}
+
+impl<F: FnMut(HotplugEvent) + Send> Hotplug<Context> for Monitor<F> {
+    fn device_arrived(&mut self, device: Device<Context>) {
+        if let Some(info) = inspect(&device, 3, |index| {
+            Mode::from_configuration_index(index).is_some()
+        }) {
+            (self.notify)(HotplugEvent::Arrived { info, adb: false });
+        } else if self.include_adb && device.device_descriptor().is_ok_and(|d| {
+            supported_download_id(d.vendor_id(), d.product_id())
+                || (d.vendor_id(), d.product_id()) == (0x18d1, 0x4d00)
+        }) {
+            if let Some(info) = inspect(&device, 1, |_| true) {
+                (self.notify)(HotplugEvent::Arrived { info, adb: true });
             }
-            Err(_) => {}
         }
-        thread::sleep(Duration::from_millis(50));
+    }
+
+    fn device_left(&mut self, device: Device<Context>) {
+        (self.notify)(HotplugEvent::Left {
+            bus: device.bus_number(),
+            address: device.address(),
+        });
     }
 }
 
-fn download_device_present(include_adb: bool) -> Result<bool> {
-    let context = Context::new().context("initialize libusb")?;
-    for device in context.devices()?.iter() {
-        let Ok(descriptor) = device.device_descriptor() else {
-            continue;
-        };
-        for index in 0..descriptor.num_configurations() {
-            let Ok(config) = device.config_descriptor(index) else {
-                continue;
-            };
-            let download_mode =
-                Mode::from_configuration_index(config.description_string_index().unwrap_or(0))
-                    .is_some();
-            for interface in config.interfaces() {
-                if interface.descriptors().any(|alt| {
-                    alt.class_code() == 0xff
-                        && alt.sub_class_code() == 0x42
-                        && ((download_mode && alt.protocol_code() == 3)
-                            || (include_adb && alt.protocol_code() == 1))
-                }) {
-                    return Ok(true);
-                }
-            }
+pub fn monitor_downloads(
+    include_adb: bool,
+    notify: impl FnMut(HotplugEvent) + Send + 'static,
+) -> Result<()> {
+    ensure!(rusb::has_hotplug(), "parallel daemon mode requires libusb hotplug support");
+    let context = Context::new().context("initialize USB hotplug")?;
+    let _registration = HotplugBuilder::new()
+        .enumerate(true)
+        .register(
+            &context,
+            Box::new(Monitor {
+                notify,
+                include_adb,
+            }),
+        )
+        .context("register USB hotplug listener")?;
+    loop {
+        match context.handle_events(None) {
+            Ok(()) | Err(rusb::Error::Interrupted) => {}
+            Err(error) => return Err(error).context("monitor USB hotplug"),
         }
     }
-    Ok(false)
 }
 
 fn wait_for_match<T>(
@@ -495,6 +582,14 @@ impl<T: BulkTransport> EasybootClient<T> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn only_known_semidrive_ids_are_download_candidates() {
+        assert!(supported_download_id(0x3273, 0x0004));
+        assert!(!supported_download_id(0x3273, 0xffff));
+        assert!(!supported_download_id(0x18d1, 0x4d00));
+        assert!(!supported_download_id(0x18d1, 0x0004));
+    }
 
     #[test]
     fn discovery_waits_for_usb_node_permissions_after_hotplug() {

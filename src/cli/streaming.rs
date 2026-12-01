@@ -1,10 +1,10 @@
 //! Forward-only download scheduling. Only deferred/reused payloads are cached.
-use super::{progress::FlashProgress, with_fastboot, Actions, Cli};
+use super::{daemon::Arrival, progress::FlashProgress, Actions, Cli};
 use crate::{config::Config, plan};
 use anyhow::{ensure, Context, Result};
 use sdeasyboot::{
-    fastboot::DeviceFailure,
-    usb::{self, EasybootClient, Mode, UsbLink},
+    fastboot::{DeviceFailure, FastbootClient},
+    usb::{self, DeviceInfo, EasybootClient, Mode, UsbLink},
 };
 use sdimage::{
     pac::{Entry, PacFileType},
@@ -15,6 +15,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     path::Path,
+    sync::mpsc::Receiver,
     thread,
     time::Duration,
 };
@@ -38,32 +39,78 @@ trait Target {
     }
 }
 
-struct UsbTarget<'a> {
+pub(super) struct UsbTarget<'a> {
     options: &'a Cli,
     settings: &'a Config,
-    rom: Option<bool>,
+    initial: Option<Arrival>,
+    handoff: Option<Receiver<DeviceInfo>>,
+    device: Option<DeviceInfo>,
     dloader: Option<bool>,
     #[cfg(any(unix, windows))]
     agent_loaded: bool,
 }
 
 impl<'a> UsbTarget<'a> {
-    fn new(options: &'a Cli, settings: &'a Config) -> Result<Self> {
-        Ok(Self {
+    fn new(options: &'a Cli, settings: &'a Config, initial: Option<Arrival>) -> Self {
+        Self {
             options,
             settings,
-            rom: None,
+            initial,
+            handoff: None,
+            device: None,
             dloader: None,
             #[cfg(any(unix, windows))]
             agent_loaded: false,
-        })
+        }
+    }
+
+    fn after_mode_change(
+        &self,
+        port: &usb::Port,
+        timeout: Duration,
+        mode: Option<Mode>,
+    ) -> Result<DeviceInfo> {
+        let Some(events) = &self.handoff else {
+            return usb::wait_on_port(port, timeout, mode);
+        };
+        let start = std::time::Instant::now();
+        let info = if timeout.is_zero() {
+            events.recv().context("USB hotplug monitor stopped")?
+        } else {
+            events
+                .recv_timeout(timeout)
+                .with_context(|| format!("wait for download mode on USB port {port}"))?
+        };
+        ensure!(
+            mode.is_none_or(|wanted| Mode::from_configuration_index(info.configuration_index) == Some(wanted)),
+            "unexpected USB mode on port {port} during handoff"
+        );
+        let remaining = if timeout.is_zero() {
+            timeout
+        } else {
+            timeout
+                .checked_sub(start.elapsed())
+                .filter(|left| !left.is_zero())
+                .with_context(|| format!("timed out waiting for USB port {port}"))?
+        };
+        info.wait_ready(remaining)
+    }
+
+    pub(super) fn with_fastboot<R>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(&mut FastbootClient<UsbLink>) -> Result<R>,
+    ) -> Result<R> {
+        let device = self.device.as_ref().context("no selected USB device")?;
+        ensure!(!self.is_rom(), "selected device is still in ROM mode");
+        operation(&mut FastbootClient::new(UsbLink::open(device.clone(), timeout)?))
     }
 
     fn stage(&mut self) -> Result<bool> {
         if let Some(dloader) = self.dloader {
             return Ok(dloader);
         }
-        let stage = with_fastboot(self.options, self.settings.timeout("get_stage"), |client| {
+        let stage = self.with_fastboot(self.settings.timeout("get_stage"), |client| {
             client.getvar("dev-stage")
         });
         let dloader = match stage {
@@ -83,15 +130,36 @@ impl Target for UsbTarget<'_> {
             !self.is_rom(),
             "ROM mode requires --fda or an FDA image from a PAC"
         );
-        with_fastboot(self.options, self.settings.timeout("default"), |client| {
+        self.with_fastboot(self.settings.timeout("default"), |client| {
             client.erase(partition)
         })
     }
     fn connect(&mut self) -> Result<()> {
-        if self.rom.is_some() {
+        if self.device.is_some() {
             return Ok(());
         }
-        if self.options.automatic {
+        let timeout = self.settings.timeout("detect_dev");
+        let initial = self.initial.take();
+        let mut adb_device = None;
+        if let Some(Arrival { info, adb, handoff }) = initial {
+            let info = info.wait_ready(timeout)?;
+            if !self.options.sn.is_empty() && self.options.sn != info.serial {
+                anyhow::bail!("USB device serial does not match --sn");
+            }
+            self.handoff = Some(handoff);
+            if !adb {
+                self.device = Some(info);
+                return Ok(());
+            }
+            adb_device = Some(info);
+        } else if self.options.automatic {
+            match usb::wait_for(1, &self.options.sn, timeout) {
+                Ok(info) => adb_device = Some(info),
+                Err(error) => sdeasyboot::statusln!("ADB auto-reboot unavailable: {error:#}; detecting download mode directly"),
+            }
+        }
+        if let Some(info) = adb_device {
+            let port = info.port()?;
             let key = self
                 .options
                 .adb_key
@@ -101,24 +169,22 @@ impl Target for UsbTarget<'_> {
                         .map(|home| std::path::PathBuf::from(home).join(".android/adbkey"))
                 })
                 .context("set --adb-key when HOME is unavailable")?;
-            if let Err(error) = sdeasyboot::adb::reboot_bootloader(
-                &self.options.sn,
-                &key,
-                self.settings.timeout("detect_dev"),
-            ) {
+            if let Err(error) = sdeasyboot::adb::reboot_bootloader_on(info, &key) {
                 sdeasyboot::statusln!(
                     "ADB auto-reboot unavailable: {error:#}; detecting download mode directly"
                 );
             }
+            self.device = Some(self.after_mode_change(&port, timeout, None)?);
+            return Ok(());
         }
-        let info = usb::wait_for(3, &self.options.sn, self.settings.timeout("detect_dev"))?;
-        self.rom =
-            Some(Mode::from_configuration_index(info.configuration_index) == Some(Mode::Rom));
+        self.device = Some(usb::wait_for(3, &self.options.sn, timeout)?);
         Ok(())
     }
 
     fn is_rom(&self) -> bool {
-        self.rom.unwrap_or(true)
+        self.device.as_ref().is_none_or(|info| {
+            Mode::from_configuration_index(info.configuration_index) == Some(Mode::Rom)
+        })
     }
 
     #[cfg(any(unix, windows))]
@@ -132,22 +198,18 @@ impl Target for UsbTarget<'_> {
         if !self.is_rom() {
             return Ok(());
         }
-        let info = usb::wait_for(3, &self.options.sn, self.settings.timeout("detect_dev"))?;
-        ensure!(
-            Mode::from_configuration_index(info.configuration_index) == Some(Mode::Rom),
-            "USB mode changed before FDA transfer"
-        );
+        let info = self.device.as_ref().context("no selected ROM device")?;
+        let port = info.port()?;
         let mut client =
-            EasybootClient::new(UsbLink::open(info, self.settings.timeout("default"))?);
+            EasybootClient::new(UsbLink::open(info.clone(), self.settings.timeout("default"))?);
         client.download_reader(reader, size)?;
         drop(client);
         thread::sleep(Duration::from_secs(3));
-        usb::wait_for_mode(
-            &self.options.sn,
+        self.device = Some(self.after_mode_change(
+            &port,
             self.settings.timeout("detect_dev"),
-            Mode::Fastboot,
-        )?;
-        self.rom = Some(false);
+            Some(Mode::Fastboot),
+        )?);
         Ok(())
     }
 
@@ -161,7 +223,7 @@ impl Target for UsbTarget<'_> {
             return Ok(());
         }
         sdeasyboot::statusln!("Bootstrap {partition}");
-        with_fastboot(self.options, self.settings.timeout(partition), |client| {
+        self.with_fastboot(self.settings.timeout(partition), |client| {
             flash_with_progress(client, partition, reader, size, false)
         })?;
         #[cfg(any(unix, windows))]
@@ -183,7 +245,7 @@ impl Target for UsbTarget<'_> {
             "ROM mode requires --fda or an FDA image from a PAC"
         );
         self.stage()?;
-        with_fastboot(self.options, self.settings.timeout(partition), |client| {
+        self.with_fastboot(self.settings.timeout(partition), |client| {
             if erase_before_flash(partition, !self.options.flash.is_empty()) {
                 client.erase(partition)?;
             }
@@ -644,24 +706,29 @@ pub(super) fn input(path: &Path) -> Result<Box<dyn Read>> {
     }
 }
 
-pub(super) fn enter_fastboot(options: &Cli, settings: &Config, directory: &Path) -> Result<()> {
+pub(super) fn enter_fastboot<'a>(
+    options: &'a Cli,
+    settings: &'a Config,
+    directory: &Path,
+) -> Result<UsbTarget<'a>> {
     ensure!(
         options.inputs().is_empty(),
         "device listing must not consume PAC inputs"
     );
     if options.fda.is_some() {
-        stream_inputs(
+        let (target, _) = stream_inputs(
             options,
             settings,
             &Actions::default(),
             directory,
-            UsbTarget::new(options, settings)?,
+            UsbTarget::new(options, settings, None),
         )?;
+        Ok(target)
     } else {
-        let mut target = UsbTarget::new(options, settings)?;
+        let mut target = UsbTarget::new(options, settings, None);
         require_fastboot(&mut target)?;
+        Ok(target)
     }
-    Ok(())
 }
 
 fn require_fastboot(target: &mut impl Target) -> Result<()> {
@@ -711,6 +778,7 @@ pub(super) fn download(
     settings: &Config,
     actions: &Actions,
     directory: &Path,
+    initial: Option<Arrival>,
 ) -> Result<()> {
     let stdin_image = if actions.flash.iter().any(|(_, path)| path == Path::new("-")) {
         Some(stage_flash_stdin(
@@ -721,15 +789,15 @@ pub(super) fn download(
     } else {
         None
     };
-    let (_target, empty) = stream_inputs(
+    let (target, empty) = stream_inputs(
         options,
         settings,
         actions,
         directory,
-        UsbTarget::new(options, settings)?,
+        UsbTarget::new(options, settings, initial),
     )?;
     if !actions.erase_all.is_empty() {
-        return with_fastboot(options, settings.timeout("default"), |client| {
+        return target.with_fastboot(settings.timeout("default"), |client| {
             erase_storages(client, &actions.erase_all)?;
             if options.reboot {
                 client.reboot()?;
@@ -739,7 +807,7 @@ pub(super) fn download(
     }
     if actions.is_empty() {
         for partition in empty {
-            with_fastboot(options, settings.timeout("default"), |client| {
+            target.with_fastboot(settings.timeout("default"), |client| {
                 client.erase(&partition)
             })?;
         }
@@ -749,12 +817,12 @@ pub(super) fn download(
             .iter()
             .filter(|_| actions.pac_flash.is_empty())
         {
-            with_fastboot(options, settings.timeout("default"), |client| {
+            target.with_fastboot(settings.timeout("default"), |client| {
                 client.erase(partition)
             })?;
         }
         for (partition, path) in &actions.flash {
-            with_fastboot(options, settings.timeout(partition), |client| {
+            target.with_fastboot(settings.timeout(partition), |client| {
                 if erase_before_flash(partition, true) {
                     client.erase(partition)?;
                 }
@@ -771,7 +839,7 @@ pub(super) fn download(
             })?;
         }
         for (partition, path) in &actions.read {
-            with_fastboot(options, settings.timeout(partition), |client| {
+            target.with_fastboot(settings.timeout(partition), |client| {
                 if path == Path::new("-") {
                     read_to_stdout(client, partition)
                 } else {
@@ -781,7 +849,7 @@ pub(super) fn download(
         }
     }
     if options.reboot {
-        with_fastboot(options, settings.timeout("default"), |client| {
+        target.with_fastboot(settings.timeout("default"), |client| {
             client.reboot()
         })?;
     }

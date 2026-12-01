@@ -1,6 +1,6 @@
 //! Native authenticated ADB bootloader reboot using libadb; no adb daemon or
 //! executable is started. The transport retains bounded libusb timeouts.
-use crate::usb::{wait_for, BulkTransport, UsbLink};
+use crate::usb::{wait_for, BulkTransport, DeviceInfo, UsbLink};
 use anyhow::{Context, Result};
 use libadb::keys::{rsa::rand_core::OsRng, AdbKey};
 use std::{
@@ -91,7 +91,15 @@ fn key(path: &Path) -> Result<AdbKey> {
 
 pub fn reboot_bootloader(serial: &str, key_path: &Path, detect_timeout: Duration) -> Result<()> {
     let info = wait_for(1, serial, detect_timeout)?;
-    let auth = key(key_path)?;
+    reboot_bootloader_on(info, key_path)
+}
+
+pub fn reboot_bootloader_on(info: DeviceInfo, key_path: &Path) -> Result<()> {
+    static KEY_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let auth = {
+        let _guard = KEY_CREATION.lock().map_err(|_| anyhow::anyhow!("ADB key lock poisoned"))?;
+        key(key_path)?
+    };
     let transport = UsbLink::open(info, Duration::from_secs(5))?;
 
     futures::executor::block_on(authenticate_and_reboot(transport, auth))

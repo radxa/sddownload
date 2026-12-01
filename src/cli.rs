@@ -1,16 +1,13 @@
 use crate::{config::Config, plan::Plan, size};
 use anyhow::{ensure, Result};
 use clap::Parser;
-use sdeasyboot::{
-    fastboot::FastbootClient,
-    usb::{self, Mode, UsbLink},
-};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::Arc,
 };
 
+mod daemon;
 mod listing_table;
 mod partitions;
 mod progress;
@@ -71,8 +68,8 @@ pub struct Cli {
     /// Reboot the device after successful operations.
     #[arg(long)]
     pub reboot: bool,
-    /// Run once per USB connection, waiting for removal between attempts.
-    #[arg(long, conflicts_with_all = ["list_partitions", "unpac_path"])]
+    /// Run in the foreground and process connected boards in parallel.
+    #[arg(long, conflicts_with_all = ["list_partitions", "unpac_path", "read"])]
     pub daemon: bool,
     /// Print diagnostics and retain temporary cached images.
     #[arg(long)]
@@ -310,21 +307,10 @@ fn partition_paths(values: &[String], option: &str) -> Result<Vec<(String, PathB
         .collect()
 }
 
-fn with_fastboot<R>(
-    options: &Cli,
-    timeout: Duration,
-    operation: impl FnOnce(&mut FastbootClient<UsbLink>) -> Result<R>,
-) -> Result<R> {
-    let info = usb::wait_for_mode(&options.sn, timeout, Mode::Fastboot)?;
-    let mut client = FastbootClient::new(UsbLink::open(info, timeout)?);
-
-    operation(&mut client)
-}
-
 pub fn execute(options: &Cli) -> Result<()> {
     ensure!(
-        !options.daemon || (!options.list_partitions && options.unpac_path.is_none()),
-        "--daemon cannot be combined with --list-partitions or --unpac-path"
+        !options.daemon || (!options.list_partitions && options.unpac_path.is_none() && options.read.is_empty()),
+        "--daemon cannot be combined with --list-partitions, --unpac-path, or --read"
     );
     if options.list_partitions {
         return partitions::run(options);
@@ -340,25 +326,19 @@ pub fn execute(options: &Cli) -> Result<()> {
     }
 
     if options.unpac_path.is_none() {
-        let run = || {
-            let temporary = Temporary::new(options.debug)?;
-            streaming::download(options, &settings, &actions, temporary.path())?;
-            if actions.read.iter().any(|(_, path)| path == Path::new("-")) {
-                sdeasyboot::statusln!("Download successfully");
-            } else {
-                sdeasyboot::console::suspend(|| println!("Download successfully"));
-            }
-            Ok(())
-        };
         if options.daemon {
-            loop {
-                daemon_cycle(
-                    |present| usb::wait_for_download_presence(present, options.automatic),
-                    run,
-                );
-            }
+            let options = options.clone();
+            return daemon::run(options.automatic, Arc::new(move |arrival| {
+                download_once(&options, &settings, &actions, Some(arrival))
+            }));
         }
-        return run();
+        download_once(options, &settings, &actions, None)?;
+        if actions.read.iter().any(|(_, path)| path == Path::new("-")) {
+            sdeasyboot::statusln!("Download successfully");
+        } else {
+            sdeasyboot::console::suspend(|| println!("Download successfully"));
+        }
+        return Ok(());
     }
 
     let temporary = Temporary::new(options.debug)?;
@@ -398,14 +378,14 @@ pub fn execute(options: &Cli) -> Result<()> {
     Ok(())
 }
 
-fn daemon_cycle(mut wait_for_presence: impl FnMut(bool), run: impl FnOnce() -> Result<()>) {
-    sdeasyboot::statusln!("Waiting for a USB device");
-    wait_for_presence(true);
-    if let Err(error) = run() {
-        sdeasyboot::statusln!("sddownload: {error:#}");
-    }
-    sdeasyboot::statusln!("Waiting for USB device removal");
-    wait_for_presence(false);
+fn download_once(
+    options: &Cli,
+    settings: &Config,
+    actions: &Actions,
+    initial: Option<daemon::Arrival>,
+) -> Result<()> {
+    let temporary = Temporary::new(options.debug)?;
+    streaming::download(options, settings, actions, temporary.path(), initial)
 }
 
 enum Temporary {
@@ -454,29 +434,5 @@ pub fn run_from(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> 
             sdeasyboot::statusln!("sddownload: {error:#}");
             1
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::RefCell;
-
-    #[test]
-    fn daemon_waits_for_removal_after_success_and_failure() {
-        let events = RefCell::new(vec![]);
-        for result in [Ok(()), Err(anyhow::anyhow!("flash failed"))] {
-            daemon_cycle(
-                |present| events.borrow_mut().push(if present { "arrival" } else { "removal" }),
-                || {
-                    events.borrow_mut().push("operation");
-                    result
-                },
-            );
-        }
-        assert_eq!(
-            events.into_inner(),
-            ["arrival", "operation", "removal", "arrival", "operation", "removal"]
-        );
     }
 }
