@@ -210,6 +210,52 @@ pub fn wait_for_mode(serial: &str, timeout: Duration, mode: Mode) -> Result<Devi
     })
 }
 
+/// Wait indefinitely for arrival or removal of a download device. Inspect
+/// descriptors without opening the device so access errors don't look like removal.
+pub fn wait_for_download_presence(present: bool, include_adb: bool) {
+    let mut reported_error = false;
+    loop {
+        match download_device_present(include_adb) {
+            Ok(found) if found == present => return,
+            Ok(_) => reported_error = false,
+            Err(error) if !reported_error => {
+                crate::statusln!("USB discovery: {error:#}");
+                reported_error = true;
+            }
+            Err(_) => {}
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn download_device_present(include_adb: bool) -> Result<bool> {
+    let context = Context::new().context("initialize libusb")?;
+    for device in context.devices()?.iter() {
+        let Ok(descriptor) = device.device_descriptor() else {
+            continue;
+        };
+        for index in 0..descriptor.num_configurations() {
+            let Ok(config) = device.config_descriptor(index) else {
+                continue;
+            };
+            let download_mode =
+                Mode::from_configuration_index(config.description_string_index().unwrap_or(0))
+                    .is_some();
+            for interface in config.interfaces() {
+                if interface.descriptors().any(|alt| {
+                    alt.class_code() == 0xff
+                        && alt.sub_class_code() == 0x42
+                        && ((download_mode && alt.protocol_code() == 3)
+                            || (include_adb && alt.protocol_code() == 1))
+                }) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn wait_for_match<T>(
     timeout: Duration,
     description: &str,

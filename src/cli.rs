@@ -71,6 +71,9 @@ pub struct Cli {
     /// Reboot the device after successful operations.
     #[arg(long)]
     pub reboot: bool,
+    /// Run once per USB connection, waiting for removal between attempts.
+    #[arg(long, conflicts_with_all = ["list_partitions", "unpac_path"])]
+    pub daemon: bool,
     /// Print diagnostics and retain temporary cached images.
     #[arg(long)]
     pub debug: bool,
@@ -157,6 +160,10 @@ impl Cli {
             // declaring another raw-image stdin consumer.
             .filter(|pair| pair[1] == "-" && pac_stdin == 0)
             .count();
+        ensure!(
+            !self.daemon || pac_stdin + fda_stdin + flash_stdin == 0,
+            "--daemon does not support stdin inputs"
+        );
         ensure!(
             pac_stdin + fda_stdin + flash_stdin <= 1,
             "stdin can only be used for one input (FDA, PAC, or --flash)"
@@ -315,6 +322,10 @@ fn with_fastboot<R>(
 }
 
 pub fn execute(options: &Cli) -> Result<()> {
+    ensure!(
+        !options.daemon || (!options.list_partitions && options.unpac_path.is_none()),
+        "--daemon cannot be combined with --list-partitions or --unpac-path"
+    );
     if options.list_partitions {
         return partitions::run(options);
     }
@@ -328,25 +339,29 @@ pub fn execute(options: &Cli) -> Result<()> {
         );
     }
 
-    let temporary = tempfile::Builder::new().prefix("sddownload-").tempdir()?;
-    let temporary = if options.debug {
-        let path = temporary.keep();
-        sdeasyboot::statusln!("Debug images retained in {}", path.display());
-        Temporary::Kept(path)
-    } else {
-        Temporary::Owned(temporary)
-    };
-
     if options.unpac_path.is_none() {
-        streaming::download(options, &settings, &actions, temporary.path())?;
-        if actions.read.iter().any(|(_, path)| path == Path::new("-")) {
-            sdeasyboot::statusln!("Download successfully");
-        } else {
-            sdeasyboot::console::suspend(|| println!("Download successfully"));
+        let run = || {
+            let temporary = Temporary::new(options.debug)?;
+            streaming::download(options, &settings, &actions, temporary.path())?;
+            if actions.read.iter().any(|(_, path)| path == Path::new("-")) {
+                sdeasyboot::statusln!("Download successfully");
+            } else {
+                sdeasyboot::console::suspend(|| println!("Download successfully"));
+            }
+            Ok(())
+        };
+        if options.daemon {
+            loop {
+                daemon_cycle(
+                    |present| usb::wait_for_download_presence(present, options.automatic),
+                    run,
+                );
+            }
         }
-        return Ok(());
+        return run();
     }
 
+    let temporary = Temporary::new(options.debug)?;
     let mut extraction = options.clone();
     let stdin_inputs = extraction
         .inputs()
@@ -383,12 +398,33 @@ pub fn execute(options: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn daemon_cycle(mut wait_for_presence: impl FnMut(bool), run: impl FnOnce() -> Result<()>) {
+    sdeasyboot::statusln!("Waiting for a USB device");
+    wait_for_presence(true);
+    if let Err(error) = run() {
+        sdeasyboot::statusln!("sddownload: {error:#}");
+    }
+    sdeasyboot::statusln!("Waiting for USB device removal");
+    wait_for_presence(false);
+}
+
 enum Temporary {
     Owned(tempfile::TempDir),
     Kept(PathBuf),
 }
 
 impl Temporary {
+    fn new(debug: bool) -> Result<Self> {
+        let temporary = tempfile::Builder::new().prefix("sddownload-").tempdir()?;
+        if debug {
+            let path = temporary.keep();
+            sdeasyboot::statusln!("Debug images retained in {}", path.display());
+            Ok(Self::Kept(path))
+        } else {
+            Ok(Self::Owned(temporary))
+        }
+    }
+
     fn path(&self) -> &Path {
         match self {
             Self::Owned(dir) => dir.path(),
@@ -418,5 +454,29 @@ pub fn run_from(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> 
             sdeasyboot::statusln!("sddownload: {error:#}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn daemon_waits_for_removal_after_success_and_failure() {
+        let events = RefCell::new(vec![]);
+        for result in [Ok(()), Err(anyhow::anyhow!("flash failed"))] {
+            daemon_cycle(
+                |present| events.borrow_mut().push(if present { "arrival" } else { "removal" }),
+                || {
+                    events.borrow_mut().push("operation");
+                    result
+                },
+            );
+        }
+        assert_eq!(
+            events.into_inner(),
+            ["arrival", "operation", "removal", "arrival", "operation", "removal"]
+        );
     }
 }

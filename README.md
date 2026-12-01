@@ -51,6 +51,7 @@ Long options use hyphens between words:
 --sd FILE        --ssd FILE       --pac FILE       --nvm FILE
 --sn SERIAL      --b-part         --skip-verify    --verify-first
 --auto           --reboot         --debug
+--daemon                          (one operation per USB connection)
 --unpac-path DIRECTORY
 --flash PARTITION PATH           (repeatable; image path or matching PAC input)
 --erase 'PARTITION'               (repeatable)
@@ -124,6 +125,23 @@ sddownload --ospi1 ospi.pac --read 'emmc1$$ssystem' ssystem.bin
 Use single quotes to preserve literal dollar signs. The old backslash-dollar
 partition spelling is also normalized. No shell interprets partition names.
 Flash, erase, reboot, and read operations interact with the connected device.
+
+### Production flashing
+
+Run `sddownload` once in the foreground and plug in one board at a time.
+
+```sh
+sddownload --daemon --emmc1 firmware.pac
+```
+
+`--daemon` waits indefinitely for arrival and removal. After each attempt,
+including a failed flash or erase, it reports the result and waits until no
+compatible USB interface is visible before accepting another board. A USB mode
+change after the attempt can also make the interface disappear. Timeouts within
+each attempt still apply. Stop the daemon with Ctrl+C or `kill`.
+
+Use file paths for PAC, FDA, and flash inputs. Daemon mode rejects stdin inputs,
+`--list-partitions`, and `--unpac-path`.
 
 ### Erase entire storage devices
 

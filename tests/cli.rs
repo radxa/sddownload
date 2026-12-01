@@ -71,6 +71,7 @@ fn supported_options_are_visible_and_removed_options_are_rejected() {
         "--skip-verify",
         "--verify-first",
         "--auto",
+        "--daemon",
         "--reboot",
         "--debug",
         "--unpac-path",
@@ -101,6 +102,24 @@ fn supported_options_are_visible_and_removed_options_are_rejected() {
 
         let error = Cli::try_parse_from(["sddownload", flag]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+}
+
+#[test]
+fn daemon_rejects_stdin_inputs() {
+    for input in [
+        vec!["--emmc1", "-"],
+        vec!["--fda", "-"],
+        vec!["--auto", "--flash", "boot", "-"],
+    ] {
+        let output = cargo_bin_cmd!("sddownload")
+            .arg("--daemon")
+            .args(input)
+            .timeout(Duration::from_secs(5))
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(stderr.contains("--daemon does not support stdin inputs"));
     }
 }
 
