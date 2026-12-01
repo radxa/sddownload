@@ -14,7 +14,7 @@ pub(super) struct Arrival {
 
 enum Event {
     Usb(HotplugEvent),
-    Finished(Port),
+    Finished(Port, bool),
     MonitorFailed(anyhow::Error),
 }
 
@@ -46,6 +46,30 @@ impl Slot {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Completion {
+    succeeded: usize,
+    failed: usize,
+}
+
+impl Completion {
+    fn record<'a>(
+        &mut self,
+        succeeded: bool,
+        mut slots: impl Iterator<Item = &'a Slot>,
+    ) -> Option<Self> {
+        if succeeded {
+            self.succeeded += 1;
+        } else {
+            self.failed += 1;
+        }
+        if slots.any(|slot| slot.active) {
+            return None;
+        }
+        Some(std::mem::take(self))
+    }
+}
+
 pub(super) fn run(
     include_adb: bool,
     operation: Arc<impl Fn(Arrival) -> Result<()> + Send + Sync + 'static>,
@@ -66,6 +90,7 @@ pub(super) fn run(
 
     let mut ports = HashMap::<Port, Slot>::new();
     let mut connections = HashMap::new();
+    let mut completion = Completion::default();
     sdeasyboot::statusln!("Waiting for SemiDrive USB devices");
     loop {
         match events.recv().context("receive USB hotplug event")? {
@@ -101,17 +126,17 @@ pub(super) fn run(
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             operation(Arrival { info, adb, handoff: next })
                         }));
+                        let succeeded = matches!(&result, Ok(Ok(())));
                         match result {
                             Ok(Ok(())) => sdeasyboot::statusln!("[USB {worker_port}] Download successfully"),
                             Ok(Err(error)) => sdeasyboot::statusln!("[USB {worker_port}] {error:#}"),
                             Err(_) => sdeasyboot::statusln!("[USB {worker_port}] Worker panicked"),
                         }
-                        let _ = done.send(Event::Finished(worker_port));
+                        let _ = done.send(Event::Finished(worker_port, succeeded));
                     })
                 {
-                    slot.active = false;
-                    slot.handoff = None;
                     sdeasyboot::statusln!("[USB {port}] Could not start worker: {error}");
+                    sender.send(Event::Finished(port, false))?;
                 }
             }
             Event::Usb(HotplugEvent::Left { bus, address }) => {
@@ -125,12 +150,19 @@ pub(super) fn run(
                     }
                 }
             }
-            Event::Finished(port) => {
+            Event::Finished(port, succeeded) => {
                 let slot = ports.get_mut(&port).expect("worker port");
                 slot.active = false;
                 slot.handoff = None;
                 if slot.removable() {
                     ports.remove(&port);
+                }
+                if let Some(completed) = completion.record(succeeded, ports.values()) {
+                    sdeasyboot::statusln!(
+                        "All current device jobs completed ({} succeeded, {} failed)",
+                        completed.succeeded,
+                        completed.failed
+                    );
                 }
             }
             Event::MonitorFailed(error) => return Err(error),
@@ -140,7 +172,32 @@ pub(super) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::Slot;
+    use super::{Completion, Slot};
+
+    #[test]
+    fn reports_when_all_jobs_finish_even_if_completed_boards_stay_connected() {
+        let mut slots = [Slot::default(), Slot::default(), Slot::default()];
+        assert!(slots[0].arrived((1, 2)));
+        assert!(slots[1].arrived((1, 3)));
+        let mut completion = Completion::default();
+
+        slots[0].active = false;
+        assert_eq!(completion.record(true, slots.iter()), None);
+        slots[1].left((1, 3));
+        assert!(!slots[1].arrived((1, 4)));
+        slots[1].active = false;
+        assert_eq!(
+            completion.record(false, slots.iter()),
+            Some(Completion { succeeded: 1, failed: 1 })
+        );
+
+        assert!(slots[2].arrived((1, 5)));
+        slots[2].active = false;
+        assert_eq!(
+            completion.record(true, slots.iter()),
+            Some(Completion { succeeded: 1, failed: 0 })
+        );
+    }
 
     #[test]
     fn two_ports_keep_independent_workers_during_rom_handoff() {

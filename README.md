@@ -142,7 +142,10 @@ must use SemiDrive IDs `3273:0001` through `3273:0005` and expose the expected
 bulk interface and configuration index. USB product strings are not used.
 
 Wait for the result for a port before swapping its board. A failed job leaves
-other workers running. Stop the foreground daemon with Ctrl+C or `kill`.
+other workers running. When the last active job finishes, the daemon reports
+how many jobs succeeded or failed. Completed devices can stay plugged in while
+the daemon processes another set of devices.
+Stop the foreground daemon with Ctrl+C or `kill`.
 Daemon mode requires libusb hotplug support and file inputs, and rejects
 `--read`, `--list-partitions`, and `--unpac-path`.
 
