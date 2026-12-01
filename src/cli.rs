@@ -26,7 +26,7 @@ mod streaming;
 )]
 pub struct Cli {
     /// List PAC metadata or query fastboot partitions; --verify-first checks CRCs.
-    #[arg(long, conflicts_with_all = ["flash", "read", "erase", "reboot", "unpac_path"])]
+    #[arg(long, conflicts_with_all = ["flash", "read", "erase", "erase_all", "reboot", "unpac_path"])]
     pub list_partitions: bool,
     /// Raw ROM FDA image, overriding PAC FDA images; use - for stdin.
     #[arg(long, value_name = "PATH", conflicts_with = "unpac_path")]
@@ -84,6 +84,9 @@ pub struct Cli {
     /// Erase a partition (repeatable).
     #[arg(long, value_name = "PARTITION", action = clap::ArgAction::Append)]
     pub erase: Vec<String>,
+    /// Wipe an entire named storage device, including its partition tables (repeatable).
+    #[arg(long, value_name = "STORAGE", conflicts_with_all = ["flash", "read", "erase", "unpac_path"])]
+    pub erase_all: Vec<String>,
     /// Read a partition into a file; PATH may be - for stdout (repeatable).
     #[arg(long, num_args = 2, value_names = ["PARTITION", "PATH"], action = clap::ArgAction::Append)]
     pub read: Vec<String>,
@@ -101,6 +104,7 @@ struct Actions {
     flash: Vec<(String, PathBuf)>,
     pac_flash: Vec<PacFlash>,
     erase: Vec<(String, u64)>,
+    erase_all: Vec<String>,
     read: Vec<(String, PathBuf)>,
 }
 
@@ -123,6 +127,7 @@ impl Actions {
         self.flash.is_empty()
             && self.pac_flash.is_empty()
             && self.erase.is_empty()
+            && self.erase_all.is_empty()
             && self.read.is_empty()
     }
 }
@@ -175,8 +180,20 @@ impl Cli {
     }
 
     fn actions(&self) -> Result<Actions> {
+        if !self.erase_all.is_empty() {
+            ensure!(
+                self.flash.is_empty()
+                    && self.read.is_empty()
+                    && self.erase.is_empty()
+                    && self.unpac_path.is_none(),
+                "--erase-all cannot be combined with --flash, --read, --erase, or --unpac-path"
+            );
+        }
         ensure!(
-            self.fda.is_some() || self.automatic || !self.inputs().is_empty(),
+            self.fda.is_some()
+                || self.automatic
+                || !self.inputs().is_empty()
+                || !self.erase_all.is_empty(),
             "specify --fda, a PAC input, or --auto"
         );
         self.validate_stdin()?;
@@ -192,6 +209,20 @@ impl Cli {
             read: partition_paths(&self.read, "--read")?,
             ..Actions::default()
         };
+        for storage in &self.erase_all {
+            // The full Fastboot command is limited to 64 bytes.
+            ensure!(
+                !storage.is_empty()
+                    && storage.len() <= 64 - "erase:$$all".len()
+                    && storage.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+                "invalid --erase-all storage name: {storage:?}"
+            );
+            ensure!(
+                !actions.erase_all.contains(storage),
+                "duplicate --erase-all storage name: {storage}"
+            );
+            actions.erase_all.push(storage.clone());
+        }
         for (partition, path) in partition_paths(&self.flash, "--flash")? {
             ensure!(
                 path == Path::new("-") || path.is_file(),

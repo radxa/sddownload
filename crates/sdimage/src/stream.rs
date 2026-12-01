@@ -1,4 +1,4 @@
-//! Forward-only PAC traversal and seekable metadata inspection. Payloads are
+//! Forward-only and seekable PAC traversal. Payloads are
 //! read for checksum verification; unchecked seekable inspection skips them.
 use crate::{
     pac::{Entry, PacFileType},
@@ -56,12 +56,21 @@ pub struct PacStream<R> {
 type SeekReader<R> = fn(&mut R, SeekFrom) -> io::Result<u64>;
 
 impl<R: Read + Seek> PacStream<R> {
+    /// Skip unread payload bytes by seeking when CRC verification is disabled.
+    pub fn new_seekable(reader: R, verify: bool) -> Result<Self> {
+        Self::seekable(reader, verify, false)
+    }
+
     /// Seek between PAC headers/tables without reading image payloads when
     /// `verify` is false. Verification deliberately reads all protected bytes.
-    pub fn with_seekable_resource_metadata(mut reader: R, verify: bool) -> Result<Self> {
+    pub fn with_seekable_resource_metadata(reader: R, verify: bool) -> Result<Self> {
+        Self::seekable(reader, verify, true)
+    }
+
+    fn seekable(mut reader: R, verify: bool, collect_resources: bool) -> Result<Self> {
         let end = reader.seek(SeekFrom::End(0))?;
         reader.rewind()?;
-        Self::new_inner(reader, verify, true, Some(R::seek), Some(end))
+        Self::new_inner(reader, verify, collect_resources, Some(R::seek), Some(end))
     }
 }
 
@@ -514,7 +523,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn seekable_catalog_skips_eight_gib_of_payload_to_reach_nested_metadata() {
+    fn seekable_traversal_skips_eight_gib_to_reach_nested_loader() {
+        #[derive(Clone)]
         struct MetadataOnly {
             regions: Vec<(u64, Vec<u8>)>,
             position: u64,
@@ -563,13 +573,13 @@ pub(crate) mod tests {
         let reader = MetadataOnly {
             regions: vec![
                 (0, root[..TABLE_END as usize].to_vec()),
-                (child_start, child[..TABLE_END as usize].to_vec()),
+                (child_start, child.clone()),
             ],
             position: 0,
             end: child_start + child.len() as u64,
             read_bytes: reads.clone(),
         };
-        let mut pac = PacStream::with_seekable_resource_metadata(reader, false).unwrap();
+        let mut pac = PacStream::with_seekable_resource_metadata(reader.clone(), false).unwrap();
         pac.finish().unwrap();
         assert!(reads.get() < 4096, "read {} bytes", reads.get());
         let names: Vec<_> = pac
@@ -582,6 +592,17 @@ pub(crate) mod tests {
             ["huge", "nested_a", "nested_a$FDA", "nested_a$empty_a"]
         );
         assert_eq!(pac.resources[0].size, huge_size);
+
+        reads.set(0);
+        let mut pac = PacStream::new_seekable(reader, false).unwrap();
+        assert_eq!(pac.next_entry().unwrap().unwrap().size, huge_size);
+        assert_eq!(pac.next_entry().unwrap().unwrap().kind, PacFileType::Fda);
+        let mut payload = vec![];
+        pac.read_to_end(&mut payload).unwrap();
+        assert_eq!(payload, b"ROM");
+        pac.finish().unwrap();
+        assert!(pac.resources.is_empty());
+        assert!(reads.get() < 4096, "read {} bytes", reads.get());
     }
 
     #[test]

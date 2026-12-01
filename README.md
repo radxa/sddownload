@@ -54,6 +54,7 @@ Long options use hyphens between words:
 --unpac-path DIRECTORY
 --flash PARTITION PATH           (repeatable; image path or matching PAC input)
 --erase 'PARTITION'               (repeatable)
+--erase-all STORAGE               (repeatable, destructive)
 --read PARTITION PATH            (repeatable; - writes stdout)
 -h / --help
 ```
@@ -123,6 +124,28 @@ sddownload --ospi1 ospi.pac --read 'emmc1$$ssystem' ssystem.bin
 Use single quotes to preserve literal dollar signs. The old backslash-dollar
 partition spelling is also normalized. No shell interprets partition names.
 Flash, erase, reboot, and read operations interact with the connected device.
+
+### Erase entire storage devices
+
+`--erase-all STORAGE` uses SemiDrive Fastboot's whole-storage erase command
+(`erase:STORAGE$$all`). It erases the selected storage, including its partition
+tables, and can leave the board unbootable. Supply the firmware's storage names
+and repeat the option for each device you want to wipe.
+
+```sh
+sddownload --sn SERIAL --erase-all emmc1
+sddownload --sn SERIAL --pac firmware.pac --erase-all emmc1 --erase-all ospi1
+sddownload --emmc1 global.pac --erase-all emmc1
+```
+
+The download agent must support whole-storage erase. If the board is in ROM
+mode, supply `--fda` or a PAC with the appropriate loaders. PAC inputs provide
+bootstrap loaders only. With regular PAC files, erase-only runs seek past unused
+images and skip PAC CRC verification by default. Use `--verify-first` to check
+the complete PAC before loading the bootstrap images and erasing. PACs supplied
+through stdin are still consumed in full. The first failed erase stops the
+operation, and any earlier erases are permanent. An optional `--reboot` runs after all erases
+succeed. The exact coverage depends on the firmware and storage hardware.
 
 Supply a raw FDA to enter download mode without a PAC:
 
@@ -284,7 +307,7 @@ Partition enumeration is optional in fastboot and has not been confirmed on
 every SemiDrive firmware. If no names are advertised, the command exits with an
 explanation instead of guessing partition names. Use PAC inspection as the
 offline alternative. Listing cannot be combined with `--flash`, `--read`,
-`--erase`, `--reboot`, or `--unpac-path`.
+`--erase`, `--erase-all`, `--reboot`, or `--unpac-path`.
 
 ## Streaming PAC downloads
 

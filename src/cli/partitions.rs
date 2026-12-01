@@ -123,7 +123,8 @@ fn print_pac(options: &Cli, output: &mut impl Write) -> Result<()> {
 
 pub(super) fn run(options: &Cli) -> Result<()> {
     ensure!(options.flash.is_empty() && options.read.is_empty() && options.erase.is_empty()
-        && !options.reboot && options.unpac_path.is_none(), "--list-partitions cannot be combined with --flash, --read, --erase, --reboot, or --unpac-path");
+        && options.erase_all.is_empty() && !options.reboot && options.unpac_path.is_none(),
+        "--list-partitions cannot be combined with --flash, --read, --erase, --erase-all, --reboot, or --unpac-path");
     if !options.inputs().is_empty() {
         return print_pac(options, &mut io::stdout().lock());
     }

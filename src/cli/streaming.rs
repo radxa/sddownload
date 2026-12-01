@@ -728,6 +728,15 @@ pub(super) fn download(
         directory,
         UsbTarget::new(options, settings)?,
     )?;
+    if !actions.erase_all.is_empty() {
+        return with_fastboot(options, settings.timeout("default"), |client| {
+            erase_storages(client, &actions.erase_all)?;
+            if options.reboot {
+                client.reboot()?;
+            }
+            Ok(())
+        });
+    }
     if actions.is_empty() {
         for partition in empty {
             with_fastboot(options, settings.timeout("default"), |client| {
@@ -779,6 +788,19 @@ pub(super) fn download(
     Ok(())
 }
 
+fn erase_storages<T: usb::BulkTransport>(
+    client: &mut sdeasyboot::fastboot::FastbootClient<T>,
+    storages: &[String],
+) -> Result<()> {
+    for storage in storages {
+        sdeasyboot::statusln!("Erasing all data on {storage}");
+        client
+            .erase(&format!("{storage}$$all"))
+            .with_context(|| format!("erase all data on {storage}"))?;
+    }
+    Ok(())
+}
+
 fn stream_inputs<T: Target>(
     options: &Cli,
     settings: &Config,
@@ -787,22 +809,36 @@ fn stream_inputs<T: Target>(
     target: T,
 ) -> Result<(T, BTreeSet<String>)> {
     options.validate_stdin()?;
+    // Erase-only runs need PAC headers and loaders, not gigabytes of OS images.
+    if !actions.erase_all.is_empty() && !options.verify_first {
+        let inputs = options.inputs();
+        if !inputs.is_empty() && inputs.iter().all(|(_, path)| path.is_file()) {
+            return validated_inputs(options, settings, actions, directory, target, true, |path| {
+                PacStream::new_seekable(File::open(path)?, false)
+            });
+        }
+    }
     #[cfg(any(unix, windows))]
     if !options.verify_first {
         return pipeline::run(options, settings, actions, directory, target);
     }
-    validated_inputs(options, settings, actions, directory, target)
+    validated_inputs(options, settings, actions, directory, target, false, |path| {
+        PacStream::new(input(path)?, !options.skip_verify)
+    })
 }
 
-fn validated_inputs<T: Target>(
+fn validated_inputs<T: Target, R: Read>(
     options: &Cli,
     settings: &Config,
     actions: &Actions,
     directory: &Path,
     target: T,
+    seekable_bootstrap: bool,
+    open_pac: impl Fn(&Path) -> Result<PacStream<R>>,
 ) -> Result<(T, BTreeSet<String>)> {
     let inputs = options.inputs();
     options.validate_stdin()?;
+    let stage_all = options.verify_first || seekable_bootstrap;
     let mut engine = Engine {
         target,
         directory,
@@ -819,20 +855,27 @@ fn validated_inputs<T: Target>(
         let fda = cache_fda(directory, options.debug, |writer| {
             Ok(io::copy(&mut source, writer)?)
         })?;
-        if options.verify_first {
+        if stage_all {
             engine.cached.push_back(fda);
         } else {
             engine.replay(fda)?;
         }
     }
     for (index, (storage, path)) in inputs.iter().enumerate() {
-        sdeasyboot::statusln!("Streaming PAC: {}", path.display());
-        let mut pac = PacStream::new(input(path)?, !options.skip_verify)?;
+        if seekable_bootstrap {
+            sdeasyboot::statusln!(
+                "Reading PAC bootstrap loaders (PAC CRC skipped): {}",
+                path.display()
+            );
+        } else {
+            sdeasyboot::statusln!("Streaming PAC: {}", path.display());
+        }
+        let mut pac = open_pac(path).with_context(|| format!("read PAC {}", path.display()))?;
         ensure!(
             pac.version == u32::from(*storage == "pac"),
             "--pac expects version 1; storage-specific PAC arguments expect version 0"
         );
-        let stage = options.verify_first || index + 1 != inputs.len();
+        let stage = stage_all || index + 1 != inputs.len();
         while let Some(entry) = pac.next_entry()? {
             selections.observe(storage, &entry)?;
             if overridden_fda(options, &entry) {
@@ -875,19 +918,21 @@ fn validated_inputs<T: Target>(
                 }
             }
         }
-        sdeasyboot::statusln!(
-            "PAC consumed{}: {}",
-            if options.skip_verify {
-                " (CRC skipped)"
-            } else {
-                " and available CRCs verified"
-            },
-            path.display()
-        );
+        if !seekable_bootstrap {
+            sdeasyboot::statusln!(
+                "PAC consumed{}: {}",
+                if options.skip_verify {
+                    " (CRC skipped)"
+                } else {
+                    " and available CRCs verified"
+                },
+                path.display()
+            );
+        }
     }
     selections.finish()?;
-    if options.verify_first {
-        // Strict mode has consumed and verified every PAC before ADB/USB writes.
+    if stage_all {
+        // Check staged FDAs before ADB/USB writes.
         for item in &engine.cached {
             if loader(&item.entry).is_some_and(|(rank, _)| rank == 0) {
                 let mut magic = [0; 4];
@@ -1375,24 +1420,133 @@ mod tests {
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     }
 
+    struct FastbootPeer {
+        responses: VecDeque<Vec<u8>>,
+        writes: Vec<Vec<u8>>,
+    }
+
+    impl usb::BulkTransport for FastbootPeer {
+        fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+            let bytes = self.responses.pop_front().context("missing response")?;
+            buffer[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+        fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+            self.writes.push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn erase_all_uses_whole_storage_commands_and_stops_on_failure() {
+        let options = Cli::try_parse_from([
+            "sddownload",
+            "--erase-all",
+            "emmc1",
+            "--erase-all",
+            "ospi1",
+            "--erase-all",
+            "ospi2",
+        ])
+        .unwrap();
+        let actions = options.actions().unwrap();
+        let mut client = sdeasyboot::fastboot::FastbootClient::new(FastbootPeer {
+            responses: [b"OKAY".to_vec(), b"FAILwrite protected".to_vec()].into(),
+            writes: vec![],
+        });
+        let error = erase_storages(&mut client, &actions.erase_all).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("erase all data on ospi1: fastboot FAIL: write protected")
+        );
+        assert_eq!(
+            client.transport.writes,
+            [b"erase:emmc1$$all".to_vec(), b"erase:ospi1$$all".to_vec()]
+        );
+    }
+
+    #[test]
+    fn erase_all_loads_pac_bootstrap_without_flashing_images() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("firmware.pac");
+        std::fs::write(
+            &path,
+            packet(&[
+                ("FDA", 0, b"ROM"),
+                ("kernel", 6, b"image"),
+                ("DA", 2, b"agent"),
+            ]),
+        )
+        .unwrap();
+        for strict in [false, true] {
+            let mut options = Cli::try_parse_from([
+                "sddownload",
+                "--emmc1",
+                path.to_str().unwrap(),
+                "--erase-all",
+                "emmc1",
+            ])
+            .unwrap();
+            options.verify_first = strict;
+            let (peer, _) = stream_inputs(
+                &options,
+                &Config::load(None).unwrap(),
+                &options.actions().unwrap(),
+                directory.path(),
+                Peer {
+                    rom: true,
+                    directory: directory.path().into(),
+                    ..Peer::default()
+                },
+            )
+            .unwrap();
+            let names: Vec<_> = peer.calls.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ["FDA", "emmc1$da"]);
+        }
+    }
+
+    #[test]
+    fn erase_all_checks_unused_payload_crc_only_with_verify_first() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("firmware.pac");
+        let mut bytes = packet(&[("FDA", 0, b"ROM"), ("kernel", 6, b"image")]);
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let mut options = Cli::try_parse_from([
+            "sddownload",
+            "--emmc1",
+            path.to_str().unwrap(),
+            "--erase-all",
+            "emmc1",
+        ])
+        .unwrap();
+        let actions = options.actions().unwrap();
+        let settings = Config::load(None).unwrap();
+        let run = |options: &Cli, connections| {
+            stream_inputs(
+                options,
+                &settings,
+                &actions,
+                directory.path(),
+                Peer {
+                    rom: true,
+                    directory: directory.path().into(),
+                    connections,
+                    ..Peer::default()
+                },
+            )
+        };
+        let (peer, _) = run(&options, Rc::default()).unwrap();
+        assert_eq!(peer.calls, [("FDA".into(), b"ROM".to_vec())]);
+
+        options.verify_first = true;
+        let connections = Rc::default();
+        let error = run(&options, Rc::clone(&connections)).err().unwrap();
+        assert!(format!("{error:#}").contains("PAC CRC mismatch"));
+        assert_eq!(connections.get(), 0);
+    }
+
     #[test]
     fn flash_stdin_stages_binary_image_and_flashes_exact_payload() {
-        use std::collections::VecDeque;
-        struct FastbootPeer {
-            responses: VecDeque<Vec<u8>>,
-            writes: Vec<Vec<u8>>,
-        }
-        impl usb::BulkTransport for FastbootPeer {
-            fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
-                let bytes = self.responses.pop_front().context("missing response")?;
-                buffer[..bytes.len()].copy_from_slice(&bytes);
-                Ok(bytes.len())
-            }
-            fn write(&mut self, bytes: &[u8]) -> Result<usize> {
-                self.writes.push(bytes.to_vec());
-                Ok(bytes.len())
-            }
-        }
         let directory = tempfile::tempdir().unwrap();
         let bytes = b"a\0\r\n\x1a\xff\x80z";
         let file = stage_flash_stdin(&mut bytes.as_slice(), directory.path(), false).unwrap();
