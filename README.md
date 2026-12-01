@@ -425,8 +425,31 @@ ADB uses a direct authenticated USB connection through `libadb`. Its default
 key is `~/.android/adbkey`; a new private key is created with mode 0600 when
 needed. The usual device authorization dialog may appear. A running ADB
 server or another downloader can own the interface and prevent direct access.
-USB operations also require the OS permissions described by the original
-SDK's udev rules. This program does not modify system udev configuration.
+
+### Linux USB permissions
+
+Use rules like these in `/etc/udev/rules.d/99-semidrive.rules` or in
+`services.udev.extraRules` on NixOS. The `add` event applies the permissions to
+each USB device node as it appears, including when the board re-enumerates
+with a different product ID after loading the FDA.
+
+```udev
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="3273", ATTR{idProduct}=="000[1-5]", GROUP="semidrive", MODE="0660"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="18d1", ATTR{idProduct}=="4d00", GROUP="semidrive", MODE="0660"
+```
+
+Create the `semidrive` group and grant the flashing account membership. On
+NixOS, declare the group in `users.groups` and apply the rules with your normal
+system rebuild. Elsewhere, reload the rules with `sudo udevadm control
+--reload-rules`. Restart the production service or start a new login session
+after changing its groups, then reconnect the board to apply the rules.
+
+`sddownload` can start before the board powers on. USB discovery retries access
+denials and devices that disappear during enumeration within the configured wait
+timeout. If it times out after a device error, the diagnostic includes the USB
+vendor and product IDs. To check both ROM and Fastboot, run
+`udevadm monitor --kernel --udev --subsystem-match=usb` and verify the group
+and mode of each `/dev/bus/usb/BBB/DDD` node after its udev `add` event.
 
 ## Libraries and protocol
 

@@ -64,6 +64,25 @@ pub struct DeviceInfo {
 }
 
 pub fn discover(protocol: u8, serial: &str) -> Result<Vec<DeviceInfo>> {
+    discover_matching(protocol, serial, |_| true)
+}
+
+#[derive(Debug)]
+struct TransientDiscovery(String);
+
+impl std::fmt::Display for TransientDiscovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransientDiscovery {}
+
+fn discover_matching(
+    protocol: u8,
+    serial: &str,
+    accepts_configuration: impl Fn(u8) -> bool,
+) -> Result<Vec<DeviceInfo>> {
     let context = Context::new().context("initialize libusb")?;
     let mut matches = vec![];
     let mut failures = vec![];
@@ -78,6 +97,10 @@ pub fn discover(protocol: u8, serial: &str) -> Result<Vec<DeviceInfo>> {
                 Ok(c) => c,
                 Err(_) => continue,
             };
+            let configuration_index = config.description_string_index().unwrap_or(0);
+            if !accepts_configuration(configuration_index) {
+                continue;
+            }
 
             for interface in config.interfaces() {
                 for alt in interface.descriptors() {
@@ -102,14 +125,23 @@ pub fn discover(protocol: u8, serial: &str) -> Result<Vec<DeviceInfo>> {
                     let (Some(input), Some(output)) = (input, output) else {
                         continue;
                     };
+                    let failure = |operation, error| {
+                        let hint = if error == rusb::Error::Access {
+                            " (check udev/device permissions)"
+                        } else {
+                            ""
+                        };
+                        let message = format!(
+                            "USB {:04x}:{:04x}: {operation}: {error}{hint}",
+                            descriptor.vendor_id(),
+                            descriptor.product_id()
+                        );
+                        (error, message)
+                    };
                     let handle = match device.open() {
                         Ok(h) => h,
                         Err(e) => {
-                            failures.push(format!(
-                                "USB {:04x}:{:04x}: {e} (check udev/device permissions)",
-                                descriptor.vendor_id(),
-                                descriptor.product_id()
-                            ));
+                            failures.push(failure("open", e));
                             break 'configs;
                         }
                     };
@@ -117,7 +149,7 @@ pub fn discover(protocol: u8, serial: &str) -> Result<Vec<DeviceInfo>> {
                         match handle.read_serial_number_string_ascii(&descriptor) {
                             Ok(s) => s,
                             Err(e) => {
-                                failures.push(format!("read USB serial: {e}"));
+                                failures.push(failure("read serial", e));
                                 break 'configs;
                             }
                         }
@@ -135,7 +167,7 @@ pub fn discover(protocol: u8, serial: &str) -> Result<Vec<DeviceInfo>> {
                         alternate: alt.setting_number(),
                         input,
                         output,
-                        configuration_index: config.description_string_index().unwrap_or(0),
+                        configuration_index,
                         serial: found_serial,
                     });
                     break 'configs;
@@ -145,60 +177,83 @@ pub fn discover(protocol: u8, serial: &str) -> Result<Vec<DeviceInfo>> {
     }
 
     if matches.is_empty() && !failures.is_empty() {
-        bail!("{}", failures.join("; "))
+        let retryable = failures
+            .iter()
+            .all(|(error, _)| matches!(error, rusb::Error::Access | rusb::Error::NoDevice));
+        let message = failures
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect::<Vec<_>>()
+            .join("; ");
+        if retryable {
+            return Err(TransientDiscovery(message).into());
+        }
+        bail!("{message}");
     }
 
     Ok(matches)
 }
 
 pub fn wait_for(protocol: u8, serial: &str, timeout: Duration) -> Result<DeviceInfo> {
-    let start = Instant::now();
-
-    loop {
-        let mut matches = discover(protocol, serial)?;
-
-        if protocol == 3 {
-            matches.retain(|d| Mode::from_configuration_index(d.configuration_index).is_some());
-        }
-
-        ensure!(
-            matches.len() <= 1,
-            "multiple compatible USB devices; select one with --sn"
-        );
-
-        if let Some(info) = matches.pop() {
-            return Ok(info);
-        }
-
-        ensure!(
-            timeout.is_zero() || start.elapsed() < timeout,
-            "timed out waiting for USB device"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_match(timeout, "USB device", || {
+        discover_matching(protocol, serial, |index| {
+            protocol != 3 || Mode::from_configuration_index(index).is_some()
+        })
+    })
 }
 
 pub fn wait_for_mode(serial: &str, timeout: Duration, mode: Mode) -> Result<DeviceInfo> {
+    wait_for_match(timeout, &format!("{mode:?} device"), || {
+        discover_matching(3, serial, |index| {
+            Mode::from_configuration_index(index) == Some(mode)
+        })
+    })
+}
+
+fn wait_for_match<T>(
+    timeout: Duration,
+    description: &str,
+    mut scan: impl FnMut() -> Result<Vec<T>>,
+) -> Result<T> {
     let start = Instant::now();
+    let mut last_failure = None;
 
     loop {
-        let mut matches = discover(3, serial)?;
-        matches.retain(|d| Mode::from_configuration_index(d.configuration_index) == Some(mode));
-
-        ensure!(
-            matches.len() <= 1,
-            "multiple compatible USB devices; select one with --sn"
-        );
-
-        if let Some(info) = matches.pop() {
-            return Ok(info);
+        match scan() {
+            Ok(mut matches) => {
+                ensure!(
+                    matches.len() <= 1,
+                    "multiple compatible USB devices; select one with --sn"
+                );
+                if let Some(info) = matches.pop() {
+                    return Ok(info);
+                }
+            }
+            Err(error) if error.is::<TransientDiscovery>() => {
+                // Linux can expose the node before udev sets its permissions.
+                if last_failure.is_none() {
+                    crate::statusln!("Waiting for {description} ({error})");
+                }
+                last_failure = Some(error);
+            }
+            Err(error) => return Err(error),
         }
 
-        ensure!(
-            timeout.is_zero() || start.elapsed() < timeout,
-            "timed out waiting for {mode:?} device"
-        );
-        thread::sleep(Duration::from_millis(50));
+        let interval = Duration::from_millis(50);
+        let delay = if timeout.is_zero() {
+            interval
+        } else {
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                let message = format!("timed out waiting for {description}");
+                return match last_failure {
+                    Some(error) => Err(error.context(message)),
+                    None => Err(anyhow::anyhow!(message)),
+                };
+            }
+            interval.min(left)
+        };
+        thread::sleep(delay);
     }
 }
 
@@ -394,6 +449,45 @@ impl<T: BulkTransport> EasybootClient<T> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn discovery_waits_for_usb_node_permissions_after_hotplug() {
+        let mut scans = [
+            Ok(vec![]),
+            Err(TransientDiscovery("USB 3273:0004: Access denied".into()).into()),
+            Ok(vec!["ready"]),
+        ]
+        .into_iter();
+        assert_eq!(
+            wait_for_match(Duration::ZERO, "USB device", || scans.next().unwrap()).unwrap(),
+            "ready"
+        );
+    }
+
+    #[test]
+    fn discovery_timeout_preserves_permission_diagnostic() {
+        let error = wait_for_match::<()>(Duration::from_millis(1), "Fastboot device", || {
+            Err(TransientDiscovery("USB 3273:0004: Access denied".into()).into())
+        })
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "timed out waiting for Fastboot device: USB 3273:0004: Access denied"
+        );
+    }
+
+    #[test]
+    fn discovery_still_reports_multiple_devices_and_nontransient_errors() {
+        for (scan, expected) in [
+            (Ok(vec![(), ()]), "multiple compatible USB devices"),
+            (Err(anyhow::anyhow!("initialize libusb")), "initialize libusb"),
+        ] {
+            let mut scan = Some(scan);
+            let error = wait_for_match(Duration::ZERO, "USB device", || scan.take().unwrap())
+                .unwrap_err();
+            assert!(error.to_string().contains(expected));
+        }
+    }
 
     #[test]
     fn active_full_partial_and_response_transfers_can_exceed_total_timeout() {
