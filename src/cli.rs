@@ -1,5 +1,5 @@
 use crate::{config::Config, plan::Plan, size};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Parser;
 use std::{
     ffi::OsString,
@@ -327,6 +327,17 @@ pub fn execute(options: &Cli) -> Result<()> {
 
     if options.unpac_path.is_none() {
         if options.daemon {
+            for (flag, path) in options
+                .inputs()
+                .into_iter()
+                .chain(options.fda.as_deref().map(|path| ("fda", path)))
+                .chain(actions.flash.iter().map(|(_, path)| ("flash", path.as_path())))
+            {
+                let describe = || format!("--{flag} input {}", path.display());
+                let metadata = path.metadata().with_context(describe)?;
+                ensure!(metadata.is_file(), "{} must be a regular file", describe());
+                std::fs::File::open(path).with_context(describe)?;
+            }
             let options = options.clone();
             return daemon::run(options.automatic, Arc::new(move |arrival| {
                 download_once(&options, &settings, &actions, Some(arrival))

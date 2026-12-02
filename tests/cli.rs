@@ -124,6 +124,27 @@ fn daemon_rejects_stdin_inputs() {
 }
 
 #[test]
+fn daemon_rejects_invalid_image_paths_before_waiting_for_usb() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing-image");
+    for (flag, path) in [
+        ("--emmc1", missing.as_path()),
+        ("--fda", missing.as_path()),
+        ("--emmc1", directory.path()),
+    ] {
+        let output = cargo_bin_cmd!("sddownload")
+            .args(["--daemon", flag])
+            .arg(path)
+            .timeout(Duration::from_secs(5))
+            .assert()
+            .code(1);
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(stderr.contains(&format!("{flag} input {}", path.display())), "{stderr}");
+        assert!(!stderr.contains("Waiting for SemiDrive USB devices"));
+    }
+}
+
+#[test]
 fn repeated_scalar_options_override_and_actions_append() {
     let options = Cli::try_parse_from([
         "sddownload",
