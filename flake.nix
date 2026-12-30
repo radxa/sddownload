@@ -8,9 +8,9 @@
       pkgsFor = system: import nixpkgs { inherit system; };
     in {
       packages = forSystems (system:
-        let pkgs = pkgsFor system;
-        in rec {
-          sddownload = pkgs.rustPlatform.buildRustPackage {
+        let
+          pkgs = pkgsFor system;
+          build = target: target.rustPlatform.buildRustPackage {
             pname = "sddownload";
             version = "2.26.2101";
             src = pkgs.lib.cleanSourceWith {
@@ -20,14 +20,18 @@
                 && builtins.baseNameOf path != "target";
             };
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.libusb1 ];
+            nativeBuildInputs = [ target.buildPackages.pkg-config ];
+            buildInputs = [ target.libusb1 ];
             doCheck = true;
             cargoBuildFlags = [ "--workspace" ];
             cargoTestFlags = [ "--workspace" ];
             meta.mainProgram = "sddownload";
           };
+        in rec {
+          sddownload = build pkgs;
           default = sddownload;
+        } // nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) {
+          sddownload-static = build pkgs.pkgsStatic;
         });
       devShells = forSystems (system:
         let pkgs = pkgsFor system;

@@ -23,6 +23,13 @@ The explicit `path:` form also works before the files in this new repository
 have been added to Git. Once tracked, ordinary `nix build` works as well.
 `flake.lock` pins nixpkgs and `Cargo.lock` pins Rust dependencies.
 
+For a standalone Linux binary, run `nix build .#sddownload-static` on x86-64
+or ARM64. Copy `result/bin/sddownload` to a Linux machine of the same
+architecture. It links musl and libusb statically, so the destination needs
+neither Nix nor a separate libusb installation. GitHub Actions uses this build
+for both Linux artifacts. After extracting an artifact, run `chmod +x sddownload`
+to restore the executable bit.
+
 Development commands:
 
 ```sh
