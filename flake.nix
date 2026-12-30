@@ -24,11 +24,19 @@
             # libusb1-sys calls sw_vers on macOS and needs the static archive
             # to produce a binary that runs outside the Nix store.
             nativeBuildInputs = [ target.buildPackages.pkg-config ]
-              ++ pkgs.lib.optional isDarwin pkgs.darwin.DarwinTools;
+              ++ pkgs.lib.optionals isDarwin [
+                pkgs.darwin.DarwinTools
+                pkgs.darwin.autoSignDarwinBinariesHook
+              ];
             buildInputs = [
               (if isDarwin then target.libusb1.override { withStatic = true; } else target.libusb1)
             ];
             env = pkgs.lib.optionalAttrs isDarwin { LIBUSB_STATIC = "1"; };
+            # Use Apple's system libiconv before the Darwin fixup hook re-signs the binary.
+            postInstall = pkgs.lib.optionalString isDarwin ''
+              install_name_tool -change "${target.libiconv}/lib/libiconv.2.dylib" \
+                /usr/lib/libiconv.2.dylib "$out/bin/sddownload"
+            '';
             doCheck = true;
             cargoBuildFlags = [ "--workspace" ];
             cargoTestFlags = [ "--workspace" ];
