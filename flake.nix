@@ -10,6 +10,7 @@
       packages = forSystems (system:
         let
           pkgs = pkgsFor system;
+          isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
           build = target: target.rustPlatform.buildRustPackage {
             pname = "sddownload";
             version = "2.26.2101";
@@ -20,8 +21,14 @@
                 && builtins.baseNameOf path != "target";
             };
             cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ target.buildPackages.pkg-config ];
-            buildInputs = [ target.libusb1 ];
+            # libusb1-sys calls sw_vers on macOS and needs the static archive
+            # to produce a binary that runs outside the Nix store.
+            nativeBuildInputs = [ target.buildPackages.pkg-config ]
+              ++ pkgs.lib.optional isDarwin pkgs.darwin.DarwinTools;
+            buildInputs = [
+              (if isDarwin then target.libusb1.override { withStatic = true; } else target.libusb1)
+            ];
+            env = pkgs.lib.optionalAttrs isDarwin { LIBUSB_STATIC = "1"; };
             doCheck = true;
             cargoBuildFlags = [ "--workspace" ];
             cargoTestFlags = [ "--workspace" ];

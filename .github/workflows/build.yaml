@@ -21,6 +21,9 @@ jobs:
           - platform: linux-arm64
             runner: ubuntu-26.04-arm
             binary: result/bin/sddownload
+          - platform: macos-arm64
+            runner: macos-latest
+            binary: result/bin/sddownload
           - platform: windows-x64
             runner: windows-latest
             binary: target/release/sddownload.exe
@@ -32,11 +35,11 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Nix
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' || runner.os == 'macOS'
         uses: cachix/install-nix-action@v32
 
-      - name: Build regular Linux binary
-        if: runner.os == 'Linux'
+      - name: Build with Nix
+        if: runner.os == 'Linux' || runner.os == 'macOS'
         run: nix build .#sddownload --print-build-logs
 
       - name: Build static Linux binary
@@ -46,6 +49,16 @@ jobs:
       - name: Verify Linux binary runs without the Nix store
         if: runner.os == 'Linux'
         run: sudo chroot --userspec="$(id -u):$(id -g)" result /bin/sddownload --version
+
+      - name: Verify macOS ARM64 binary
+        if: runner.os == 'macOS'
+        run: |
+          lipo result/bin/sddownload -verify_arch arm64
+          if otool -L result/bin/sddownload | tail -n +2 | grep -Ev '^[[:space:]]+/(usr/lib|System/Library)/'; then
+            echo "::error::macOS binary depends on a non-system library"
+            exit 1
+          fi
+          result/bin/sddownload --version
 
       - name: Build Windows binary
         if: runner.os == 'Windows'
@@ -97,6 +110,7 @@ jobs:
           mkdir dist
           mv artifacts/sddownload-linux-x64/sddownload dist/sddownload-linux-x64
           mv artifacts/sddownload-linux-arm64/sddownload dist/sddownload-linux-arm64
+          mv artifacts/sddownload-macos-arm64/sddownload dist/sddownload-macos-arm64
           mv artifacts/sddownload-windows-x64/sddownload.exe dist/sddownload-windows-x64.exe
           mv artifacts/sddownload-windows-arm64/sddownload.exe dist/sddownload-windows-arm64.exe
           gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" \
