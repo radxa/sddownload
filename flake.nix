@@ -12,8 +12,8 @@
           pkgs = pkgsFor system;
           isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
           build = target: target.rustPlatform.buildRustPackage {
-            pname = "sddownload";
-            version = "2.26.2101";
+            pname = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.name;
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
             src = pkgs.lib.cleanSourceWith {
               src = ./.;
               filter = path: type:
