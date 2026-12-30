@@ -47,7 +47,7 @@ evaluating a path flake. Package builds also filter out `target/` explicitly.
 Without Nix, install Rust 1.87 or newer, pkg-config, and libusb development
 files, then run `cargo build --release`. The Nix package runs the workspace
 tests as part of its build on Linux and Apple Silicon macOS. On Apple Silicon,
-`nix build .#sddownload` links libusb statically. CI checks that the
+`nix build .#sddownload` links libusb and libiconv statically. CI checks that the
 `sddownload-macos-arm64` binary uses only macOS system libraries.
 
 ## CLI compatibility

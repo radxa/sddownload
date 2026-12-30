@@ -54,7 +54,12 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           lipo result/bin/sddownload -verify_arch arm64
-          if otool -L result/bin/sddownload | tail -n +2 | grep -Ev '^[[:space:]]+/(usr/lib|System/Library)/'; then
+          libraries=$(otool -L result/bin/sddownload)
+          if grep -F '/libiconv.' <<< "$libraries"; then
+            echo "::error::libiconv must be linked statically"
+            exit 1
+          fi
+          if tail -n +2 <<< "$libraries" | grep -Ev '^[[:space:]]+/(usr/lib|System/Library)/'; then
             echo "::error::macOS binary depends on a non-system library"
             exit 1
           fi
