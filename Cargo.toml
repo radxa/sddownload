@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "sddownload"
-version = "2.26.2101"
+version = "2.27.0"
 edition = "2021"
 rust-version = "1.87"
 description = "Native SemiDrive PAC downloader"
