@@ -16,13 +16,16 @@ jobs:
       matrix:
         include:
           - platform: linux-x64
-            runner: ubuntu-24.04
+            runner: ubuntu-latest
             binary: result/bin/sddownload
           - platform: linux-arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-26.04-arm
             binary: result/bin/sddownload
           - platform: windows-x64
-            runner: windows-2025
+            runner: windows-latest
+            binary: target/release/sddownload.exe
+          - platform: windows-arm64
+            runner: windows-11-arm
             binary: target/release/sddownload.exe
 
     steps:
@@ -54,3 +57,47 @@ jobs:
           name: sddownload-${{ matrix.platform }}
           path: ${{ matrix.binary }}
           if-no-files-found: error
+
+  release:
+    name: Release new version
+    needs: build
+    runs-on: ubuntu-slim
+    permissions:
+      contents: write
+    concurrency: sddownload-release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check for an existing version tag
+        id: check
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if git show-ref --verify --quiet "refs/tags/$version"; then
+            echo "Tag $version already exists; skipping release."
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download built binaries
+        if: steps.check.outputs.version != ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: sddownload-*
+          path: artifacts
+
+      - name: Publish GitHub release
+        if: steps.check.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          mkdir dist
+          mv artifacts/sddownload-linux-x64/sddownload dist/sddownload-linux-x64
+          mv artifacts/sddownload-linux-arm64/sddownload dist/sddownload-linux-arm64
+          mv artifacts/sddownload-windows-x64/sddownload.exe dist/sddownload-windows-x64.exe
+          mv artifacts/sddownload-windows-arm64/sddownload.exe dist/sddownload-windows-arm64.exe
+          gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" \
+            --generate-notes dist/*
